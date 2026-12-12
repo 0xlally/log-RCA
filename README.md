@@ -2,7 +2,7 @@
 
 基于 Wazuh 的 Linux 日志调查服务。Wazuh 负责采集、告警、检索和展示。调查 Agent 回查原始记录，调用 DeepSeek 选择补查工具，在原生看板上给出时间线、待证假设和下一步建议。
 
-[需求与架构图](大模型日志检测与RCA需求访谈.md) · [部署和验收](investigation/lab/README.md) · [API 与数据边界](investigation/README.md) · [Windows 试点设计](Wazuh可疑登录PoC落地方案.md)
+[架构图与设计思路](ARCHITECTURE.md) · [部署和验收](investigation/lab/README.md) · [API 与数据边界](investigation/README.md)
 
 ## 试点范围
 

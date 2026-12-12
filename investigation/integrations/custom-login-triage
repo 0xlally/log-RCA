@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Wazuh Integrator entry point. Failed deliveries go to a durable local spool."""
+import json
+import os
+from pathlib import Path
+import secrets
+import ssl
+import sys
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+CONFIG = Path(os.getenv("TRIAGE_CONFIG", "/var/ossec/etc/login-triage.json"))
+
+
+def deliver(payload, config):
+    url = config["url"]
+    if urlparse(url).scheme != "https":
+        raise ValueError("Integration requires HTTPS")
+    context = ssl.create_default_context(cafile=config.get("ca_file") or None)
+    request = Request(url, data=json.dumps(payload).encode(), headers={"Authorization": "Bearer " + config["token"], "Content-Type": "application/json"})
+    with urlopen(request, timeout=5, context=context) as response:
+        if response.status != 202:
+            raise ValueError("Unexpected response status")
+
+
+def main():
+    config = json.loads(CONFIG.read_text())
+    spool = Path(config.get("spool", "/var/ossec/queue/login-triage"))
+    spool.mkdir(parents=True, exist_ok=True, mode=0o750)
+    if len(sys.argv) > 1 and sys.argv[1] == "--replay":
+        failed = 0
+        for path in sorted(spool.glob("*.json"))[:100]:
+            try:
+                deliver(json.loads(path.read_text()), config)
+                path.unlink()
+            except Exception:
+                failed += 1
+        print(json.dumps({"failed": failed}))
+        return int(failed > 0)
+    payload = json.loads(Path(sys.argv[1]).read_text())
+    agent = payload.get("agent", {}).get("id")
+    if config.get("agents") and agent not in config["agents"]:
+        return 0
+    if not payload.get("decoder", {}).get("name", "").startswith("sshd"):
+        return 0
+    for _ in range(2):
+        try:
+            deliver(payload, config)
+            return 0
+        except Exception:
+            pass
+    path = spool / (secrets.token_hex(16) + ".json")
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("x", encoding="utf-8") as stream:
+        os.chmod(temporary, 0o640)
+        json.dump(payload, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+    print("Investigation delivery failed; event saved to spool", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

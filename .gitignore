@@ -1,0 +1,7 @@
+**/__pycache__/
+**/*.pyc
+.env
+.env.*
+investigation/data/
+investigation/lab/runtime/
+*.log

@@ -1,4 +1,5 @@
 """Prepare an isolated Wazuh Docker lab. Run with the host Python."""
+import sys
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,8 @@ def linux(*args, **kwargs):
 
 def main():
     RUNTIME.mkdir(exist_ok=True)
+    if os.name == 'posix':
+        RUNTIME.chmod(0o700)
     vendor = RUNTIME / 'vendor'
     if not vendor.exists():
         subprocess.run(['git', 'clone', '--depth', '1', '--branch', 'v'+VERSION,
@@ -59,7 +62,7 @@ def main():
                 '-extfile', linux_path(extension), '-out', linux_path(certs/(name+'.pem')))
     shutil.copyfile(certs/'root-ca.pem', certs/'root-ca-manager.pem')
     def password_hash(password):
-        result = linux('python3', '-c', 'import bcrypt,sys; print(bcrypt.hashpw(sys.stdin.buffer.read(),bcrypt.gensalt()).decode())',
+        result = linux('python3' if os.name == 'nt' else sys.executable, '-c', 'import bcrypt,sys; print(bcrypt.hashpw(sys.stdin.buffer.read(),bcrypt.gensalt()).decode())',
                        input=password.encode(), stdout=subprocess.PIPE)
         return result.stdout.decode().strip()
     users = '_meta:\n  type: internalusers\n  config_version: 2\n'
@@ -77,7 +80,7 @@ def main():
     config = config.replace('<syscheck>\n    <disabled>no', '<syscheck>\n    <disabled>yes')
     config = config.replace('<sca>\n    <enabled>yes', '<sca>\n    <enabled>no')
     config = config.replace('<vulnerability-detection>\n    <enabled>yes', '<vulnerability-detection>\n    <enabled>no')
-    integration = '''<integration><name>custom-login-triage</name><rule_id>5715,40112</rule_id><alert_format>json</alert_format></integration>'''
+    integration = '''<integration><name>custom-login-triage</name><rule_id>5715,40112,2961,100210,100211,5402,5403,5407,5902,550,553,554,504,506</rule_id><alert_format>json</alert_format></integration>'''
     config = config.replace('</ossec_config>', integration+'\n</ossec_config>', 1)
     manager_path.write_text(config)
     dashboard_config = stack/'config/wazuh_dashboard/wazuh.yml'
@@ -112,12 +115,35 @@ def main():
     (RUNTIME/'login-triage.json').write_text(json.dumps(integration_config))
     def mount(source, target, readonly=True):
         return {'type':'bind', 'source':str(source.resolve()), 'target':target, 'read_only':readonly}
+    old_compose = RUNTIME/'compose.json'
+    prior = json.loads(old_compose.read_text())['services']['investigation']['ports'][0]['published'] if old_compose.exists() else '8080'
     services['investigation'] = {'image':'python:3.12-slim', 'working_dir':'/app', 'command':['python3','server.py'],
         'restart':'unless-stopped', 'environment':{'BIND':'0.0.0.0','BACKEND':'indexer','DATA_DIR':'/data',
             'INDEXER_URL':'https://wazuh.indexer:9200','INDEXER_USER':'triage_reader','INDEXER_PASSWORD':credentials['reader'],
             'INDEXER_CA':'/certs/root-ca.pem', 'RETRY_DELAYS':'5,15,30,60,120', 'WAZUH_WRITEBACK':'1'},
-        'ports':[{'target':8080,'published':'8080','host_ip':'127.0.0.1'}],
-        'volumes':[mount(APP,'/app'),mount(data,'/data',False),mount(certs/'root-ca.pem','/certs/root-ca.pem')]}
+        'ports':[{'target':8080,'published':os.getenv('RCA_PORT',prior),'host_ip':'127.0.0.1'}],
+        'volumes':[mount(data,'/data',False),mount(certs/'root-ca.pem','/certs/root-ca.pem')]}
+    # Only mount application sources. The lab directory contains local secrets.
+    worker = services['investigation']
+    worker['volumes'] = [mount(APP / name, '/app/' + name) for name in
+                         ('server.py', 'wazuh_output.py', 'investigation_agent.py','deepseek.py')] + worker['volumes']
+    devices = RUNTIME/'devices.json'
+    if not devices.exists():
+        devices.write_text('{}')
+    worker['volumes'].append(mount(devices, '/config/devices.json'))
+    worker['environment']['DEVICE_CONFIG'] = '/config/devices.json'
+    key = RUNTIME/'deepseek.key'
+    if not key.exists():
+        key.touch(mode=0o600)
+    key.chmod(0o600)
+    worker['volumes'].append(mount(key, '/run/secrets/deepseek'))
+    worker['environment']['DEEPSEEK_KEY_FILE'] = '/run/secrets/deepseek'
+    worker['environment']['DEEPSEEK_MODEL'] = os.getenv('DEEPSEEK_MODEL','deepseek-flash')
+    # Official 4.14.5 Dashboard and Indexer use UID 1000 inside containers.
+    if os.name == 'posix' and os.getuid() != 1000:
+        for name in ('wazuh.indexer', 'wazuh.dashboard'):
+            paths = [v['source'] for v in services[name]['volumes'] if v['type'] == 'bind']
+            subprocess.run(['setfacl','-m','u:1000:r--',*paths], check=True)
     proxy = RUNTIME/'proxy.conf'
     proxy.write_text('''server {
       listen 443 ssl;
@@ -127,13 +153,12 @@ def main():
       location / { set $triage_backend investigation:8080; proxy_pass http://$triage_backend; }
     }\n''')
     services['triage.proxy'] = {'image':'nginx:stable-alpine', 'restart':'unless-stopped',
-        'volumes':[mount(proxy,'/etc/nginx/conf.d/default.conf'),mount(certs,'/certs')], 'depends_on':['investigation']}
+        'volumes':[mount(proxy,'/etc/nginx/conf.d/default.conf'),mount(certs/'triage.proxy.pem','/certs/triage.proxy.pem'),
+                   mount(certs/'triage.proxy-key.pem','/certs/triage.proxy-key.pem')], 'depends_on':['investigation']}
     services['ssh-endpoint'] = {'build': {'context': str((HERE/'endpoint').resolve())}, 'hostname':'linux-ssh-poc',
-        'restart':'unless-stopped','volumes':[mount(RUNTIME/'ssh-password','/run/secrets/ssh_password'),
+        'restart':'unless-stopped','volumes':[mount(HERE/'endpoint/start.py','/opt/start.py'),mount(RUNTIME/'ssh-password','/run/secrets/ssh_password'),
             {'type':'volume','source':'ssh_agent_etc','target':'/var/ossec/etc'}],
         'depends_on':['wazuh.manager']}
-    services['ssh-client'] = {'image':'login-poc-ssh-endpoint', 'entrypoint':['sleep','infinity'],
-                             'volumes':[mount(RUNTIME/'ssh-password','/run/secrets/ssh_password')]}
     services['ssh-endpoint']['image'] = 'login-poc-ssh-endpoint'
     (RUNTIME/'compose.json').write_text(json.dumps(compose, indent=2))
     for path in (secret_path, RUNTIME/'compose.json', RUNTIME/'ssh-password',

@@ -1,41 +1,29 @@
-# Wazuh SSH 登录调查扩展
+# log-RCA
 
-基于 Wazuh 采集、检测和原生 Dashboard，补充 SSH 登录告警后的证据回查和下一步日志建议。
+基于 Wazuh 的 Linux 日志调查服务。Wazuh 负责采集、告警、检索和展示。调查 Agent 回查原始记录，调用 DeepSeek 选择补查工具，在原生看板上给出时间线、待证假设和下一步建议。
 
-## 已实现
+[需求与架构图](大模型日志检测与RCA需求访谈.md) · [部署和验收](investigation/lab/README.md) · [API 与数据边界](investigation/README.md) · [Windows 试点设计](Wazuh可疑登录PoC落地方案.md)
 
-- 接收 Wazuh 的普通 SSH 成功告警和「多次失败后成功」升级告警。
-- 从原始事件索引回查同主机、同账号的失败记录，保留证据引用。
-- 推荐目标主机的认证与进程审计日志，以及来源设备或跳板机的补查方向。
-- 将结果写入专用索引，在 Wazuh Discover 和原生看板中展示。
-- 持久化任务、处理重复告警和归档延迟，失败写回自动重试。
+## 试点范围
 
-## Linux 实验环境
+| 触发事件 | 自动回查 |
+| --- | --- |
+| SSH 多次失败后成功 | 同一主机、同一账号，默认在成功前 10 分钟内至少 5 条失败 |
+| 新建账号 | 截至调查时已入库的后续活动，最多观察创建后 24 小时 |
+| 加入 sudo 或 wheel 组 | 创建记录、近期登录和权限使用，保留日志中可见的变更人 |
+| sudo 到 root | 原账号的创建记录、登录及授权时间线 |
+| 敏感配置变更 | 同主机同一路径近 24 小时的变更记录 |
+| Agent 断连或停止 | 断连前 24 小时的最近归档和采集状态事件 |
 
-需要 Docker Compose、Git、Python 3、OpenSSL 和 python3-bcrypt。Windows 上的脚本使用 kali-linux WSL 提供 OpenSSL 和 bcrypt。
+调查结果供人工复核。未接入的设备列作补查建议。模型不可用时保留规则结果，不执行自动处置。
 
-```sh
-cd investigation
-python3 lab/setup.py
-docker compose -f lab/runtime/compose.json build ssh-endpoint
-docker compose -f lab/runtime/compose.json up -d
-python3 lab/bootstrap.py
-python3 lab/dashboard.py
-python3 lab/exercise.py
-```
+## 快速开始
 
-开发环境的 Wazuh 管理员为 `admin / 123456`，网页地址为 https://localhost:8443/app/dashboards#/view/login-triage。实验 CA、服务密码、令牌、数据库和日志在本地生成并通过 Git 忽略规则排除。
-
-真实 SSH 测试使用专用容器和账号，执行 5 次失败登录及一次成功登录，验证采集、告警、回查和调查结果写回。已验证 Linux 真实链路，单元测试覆盖归档去重、查询隔离、延迟补证和写回重试。
-
-## 文档
-
-- [部署与运行](investigation/lab/README.md)
-- [调查服务和 API](investigation/README.md)
-- [PoC 方案](Wazuh可疑登录PoC落地方案.md)
-- [需求访谈](大模型日志检测与RCA需求访谈.md)
+在专用 Linux 实验机上按[部署说明](investigation/lab/README.md)准备依赖和密钥。仅运行标准库测试可执行以下命令。
 
 ```sh
 cd investigation
 python3 -m unittest discover -s tests -v
 ```
+
+看板为 **Linux 系统异常调查**。按账号或 case_id 筛选，查看最近一条调查的事件顺序，在 Discover 展开记录核对原始证据。图中的连线仅表示时间先后。

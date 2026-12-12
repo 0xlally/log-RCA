@@ -24,11 +24,26 @@ def security(path, payload):
 def main():
     credentials = json.loads((HERE/'runtime/credentials.json').read_text())
     manager = container('wazuh.manager')
+    integration = '/var/ossec/integrations/custom-login-triage'
+    stat = subprocess.run(['docker','exec',manager,'stat','-c','%Y',integration], capture_output=True,text=True)
+    install = stat.returncode != 0 or stat.stdout.strip() == '0'
+    rules_changed = False
+    for kind in ('decoders', 'rules'):
+        path = HERE.parent / 'integrations' / ('rca_' + kind + '.xml')
+        target = '/var/ossec/etc/' + kind + '/' + path.name
+        current = subprocess.run(['docker', 'exec', manager, 'cat', target], capture_output=True)
+        if current.stdout != path.read_bytes():
+            subprocess.run(['docker', 'cp', str(path), manager+':'+target], check=True)
+            subprocess.run(['docker', 'exec', manager, 'chown', 'root:wazuh', target], check=True)
+            rules_changed = True
+    subprocess.run(['docker', 'exec', manager, '/var/ossec/bin/wazuh-analysisd', '-t'], check=True)
     for source, target in ((HERE.parent/'integrations/custom-login-triage','/var/ossec/integrations/custom-login-triage'),
                            (HERE/'runtime/login-triage.json','/var/ossec/etc/login-triage.json')):
         subprocess.run(['docker','cp',str(source),manager+':'+target],check=True)
     subprocess.run(['docker','exec',manager,'bash','-c',
         'chown root:wazuh /var/ossec/integrations/custom-login-triage /var/ossec/etc/login-triage.json && chmod 750 /var/ossec/integrations/custom-login-triage && chmod 640 /var/ossec/etc/login-triage.json && install -d -o wazuh -g wazuh -m 750 /var/ossec/queue/login-triage'],check=True)
+    # Reproducible source archives can have epoch mtimes, which integratord treats as missing.
+    subprocess.run(['docker','exec',manager,'touch',integration],check=True)
     subprocess.run(['docker','cp',str(HERE/'runtime/stack/config/wazuh_cluster/wazuh_manager.conf'),manager+':/tmp/login-poc-manager.conf'],check=True)
     update_config = '''from pathlib import Path
 source=Path('/tmp/login-poc-manager.conf').read_bytes()
@@ -63,12 +78,12 @@ print('Archive setting updated:',n)
     changed = subprocess.run(['docker','exec','-i',container('wazuh.manager'),'/var/ossec/framework/python/bin/python3','-'],input=script,text=True,check=True,capture_output=True)
     print(changed.stdout)
     subprocess.run(['docker','exec',container('wazuh.manager'),'filebeat','test','config'],check=True)
-    if 'updated: 1' in changed.stdout or 'changed: 1' in config_result.stdout:
-        subprocess.run(COMPOSE+['restart','wazuh.manager'],check=True)
+    if install or rules_changed or 'updated: 1' in changed.stdout or 'changed: 1' in config_result.stdout:
+        subprocess.run(COMPOSE+['restart','--no-deps','wazuh.manager'],check=True)
     # Wait for manager initialization and the dedicated agent's connection.
-    for _ in range(30):
+    for _ in range(60):
         result = subprocess.run(['docker','exec',container('wazuh.manager'),'/var/ossec/bin/agent_control','-l'],text=True,capture_output=True)
-        if result.returncode==0 and 'linux-ssh-poc' in result.stdout and 'Active' in result.stdout.split('linux-ssh-poc',1)[1]:
+        if result.returncode==0 and any('linux-ssh-poc' in line and line.endswith(', Active') for line in result.stdout.splitlines()):
             print(result.stdout)
             break
         time.sleep(2)

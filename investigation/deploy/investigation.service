@@ -1,5 +1,5 @@
 [Unit]
-Description=SSH login investigation PoC
+Description=log-RCA Linux investigation service
 After=network.target
 
 [Service]

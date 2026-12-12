@@ -5,3 +5,10 @@
 investigation/data/
 investigation/lab/runtime/
 *.log
+*.key
+*.pem
+*.db
+*.db-wal
+*.db-shm
+access-token
+credentials.json

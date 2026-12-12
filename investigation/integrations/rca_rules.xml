@@ -1,0 +1,12 @@
+<group name="syslog,rca_privilege,">
+  <rule id="100210" level="8">
+    <decoded_as>rca-usermod</decoded_as>
+    <field name="group" type="pcre2">^(sudo|wheel)$</field>
+    <description>Account $(dstuser) added to privileged group $(group).</description>
+  </rule>
+  <rule id="100211" level="8">
+    <if_sid>2960</if_sid>
+    <field name="group" type="pcre2">^wheel$</field>
+    <description>Account $(dstuser) added to wheel.</description>
+  </rule>
+</group>

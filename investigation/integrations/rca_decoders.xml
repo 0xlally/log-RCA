@@ -1,0 +1,6 @@
+<!-- Only the regular group line. Some systems also emit a shadow group copy. -->
+<decoder name="rca-usermod">
+  <program_name type="pcre2">^usermod$</program_name>
+  <regex type="pcre2">^add '([^']+)' to group '(sudo|wheel)'\s*$</regex>
+  <order>dstuser,group</order>
+</decoder>

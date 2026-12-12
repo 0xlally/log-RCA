@@ -1,82 +1,78 @@
-"""Exercise the lab's dedicated SSH account and verify the complete pipeline."""
+"""Replay labeled syslog fixtures through a real Wazuh Agent. No account changes."""
+import argparse
 import json
 from pathlib import Path
+import secrets
 import subprocess
 import time
 from urllib.request import Request, urlopen
-from datetime import datetime, timezone
-from dashboard import indexer
+
+from bootstrap import container
+from dashboard import dashboard, indexer
 
 HERE = Path(__file__).resolve().parent
-COMPOSE = ['docker','compose','-f',str(HERE/'runtime/compose.json')]
+RUNTIME = HERE / 'runtime'
 
 
-def main():
-    token = (HERE/'runtime/investigation-data/access-token').read_text().strip()
-    started = datetime.now(timezone.utc).isoformat()
-    client = subprocess.check_output(COMPOSE+['ps','-q','ssh-client'],text=True).strip()
-    if not client:
-        raise RuntimeError('Start the dedicated ssh-client service first')
-    for _ in range(30):
-        ready = subprocess.run(['docker','exec',client,'python3','-c',
-            'import socket; socket.create_connection(("ssh-endpoint",22),timeout=2).close()'],capture_output=True)
-        if ready.returncode==0:
-            break
-        time.sleep(1)
-    else:
-        raise RuntimeError('SSH test endpoint did not become ready')
-    ssh = ['ssh','-o','StrictHostKeyChecking=accept-new','-o','UserKnownHostsFile=/tmp/poc_known_hosts',
-           '-o','PreferredAuthentications=password','-o','PubkeyAuthentication=no','-o','NumberOfPasswordPrompts=1',
-           '-o','ConnectTimeout=5','poclogin@ssh-endpoint','echo POC_SSH_SUCCESS']
-    subprocess.run(['docker','exec',client,'sh','-c',"umask 077; printf '%s' invalid-poc-test-password > /tmp/poc_wrong"],check=True)
-    for number in range(5):
-        result = subprocess.run(['docker','exec',client,'sshpass','-f','/tmp/poc_wrong',*ssh],capture_output=True,text=True)
-        denied = result.returncode == 5 or (result.returncode == 255 and 'Permission denied (publickey,password).' in result.stderr)
-        if not denied:
-            raise RuntimeError(f'Expected one failed authentication, got {result.returncode}: '+result.stderr)
-        print(f'Dedicated SSH test failure {number+1}/5 recorded')
-    result = subprocess.run(['docker','exec',client,'sshpass','-f','/run/secrets/ssh_password',*ssh],capture_output=True,text=True,check=True)
-    if 'POC_SSH_SUCCESS' not in result.stdout:
-        raise RuntimeError('SSH command did not confirm login')
-    print('Dedicated SSH login succeeded; waiting for Wazuh collection and indexing.')
-    for _ in range(60):
-        request = Request('http://127.0.0.1:8080/api/cases',headers={'Authorization':'Bearer '+token})
-        with urlopen(request,timeout=5) as response:
-            body = json.load(response)
-        matches = [case for case in body['cases'] if case['event']['user']=='poclogin'
-                   and case['updated']>=started and case['report'].get('matched') and case['state']=='review']
-        if matches:
-            case = matches[0]
-            if case['report']['backend']!='indexer' or not all(x.get('index_ref') for x in case['report']['evidence'] if x['outcome']=='failure'):
-                raise RuntimeError('Evidence was not retrieved from the real Indexer')
-            current_failures = [x for x in case['report']['evidence'] if x['outcome']=='failure'
-                                and datetime.fromisoformat(x['time'].replace('Z','+00:00')) >= datetime.fromisoformat(started)]
-            if len(current_failures)<5:
-                retry = Request('http://127.0.0.1:8080/api/cases/'+case['id']+'/retry',data=b'{}',
-                                headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
-                with urlopen(retry,timeout=5) as response:
-                    response.read()
-                time.sleep(3)
-                continue
-            native = indexer('GET','/wazuh-investigations-1/_search',{'query':{'ids':{'values':[case['id']]}}})
-            if not native['hits']['hits'] or native['hits']['hits'][0]['_source']['updated'] != case['updated']:
-                time.sleep(3)
-                continue
-            report = {'run_started':started,'run_failure_count':len(current_failures),
-                      'case_id':case['id'],'host':case['event']['host_name'],
-                      'agent_id':case['event']['host'],'failure_count':case['report']['failure_count'],
-                      'backend':body['backend'],'rule_id':case['event']['raw'].get('rule',{}).get('id'),
-                      'query_status':case['report']['query_status'],
-                      'result_index':'wazuh-investigations-1',
-                      'dashboard':'https://localhost:8443/app/dashboards#/view/login-triage',
-                      'index_refs':[x['index_ref'] for x in case['report']['evidence'] if x.get('index_ref')],
-                      'recommendations':case['report']['recommendations']}
-            (HERE/'runtime/last-verification.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
-            print(json.dumps(report,ensure_ascii=False,indent=2))
-            return
+def main(require_ai):
+    user = 'rcatest' + secrets.token_hex(4)
+    print('Replay identity:', user, flush=True)
+    endpoint = container('ssh-endpoint')
+    if not endpoint:
+        raise RuntimeError('Missing lab endpoint')
+    token = (RUNTIME/'investigation-data/access-token').read_text().strip()
+    port = json.loads((RUNTIME/'compose.json').read_text())['services']['investigation']['ports'][0]['published']
+    request = Request(f'http://127.0.0.1:{port}/api/cases', headers={'Authorization':'Bearer '+token})
+
+    def emit(program, line):
+        subprocess.run(['docker','exec',endpoint,'logger','-p','authpriv.info','-t',program,'--',line],check=True)
+        time.sleep(0.4)
+
+    emit('useradd', f'new user: name={user}, UID=1705, GID=1705, home=/home/{user}, shell=/bin/sh')
+    for i in range(5):
+        emit('sshd', f'Failed password for {user} from 192.0.2.73 port {41000+i} ssh2')
+    emit('sshd', f'Accepted password for {user} from 192.0.2.73 port 41100 ssh2')
+    emit('usermod', f"add '{user}' to group 'sudo'")
+    emit('sudo', f'{user} : TTY=pts/1 ; PWD=/tmp ; USER=root ; COMMAND=/usr/bin/id')
+    # The only test file is in an isolated lab fixture directory, outside /etc.
+    fixture = '/opt/rca-fixture/'+user+'.conf'
+    subprocess.run(['docker','exec',endpoint,'touch',fixture],check=True)
+    required = {'created','success','group_grant','sudo_root','config_change'}
+    deadline = time.monotonic()+300
+    latest = None
+    while time.monotonic() < deadline:
+        with urlopen(request, timeout=8) as response:
+            cases = json.load(response)['cases']
+        found = {c['event']['outcome']:c for c in cases if c['event']['user']==user or c['event'].get('path')==fixture}
+        state = {k:(v['state'],v['report'].get('analysis_mode')) for k,v in found.items()}
+        if state != latest:
+            print(state,flush=True)
+            latest = state
+        if required <= found.keys() and all(found[k]['state']=='review' for k in required):
+            docs = indexer('GET','/wazuh-investigations-1/_search',
+                           {'query':{'ids':{'values':[found[k]['id'] for k in required]}}})
+            native = {x['_id']:x['_source'] for x in docs['hits']['hits']}
+            if all(native.get(found[k]['id'],{}).get('updated') == found[k]['updated'] for k in required):
+                break
         time.sleep(3)
-    raise RuntimeError('No fully verified case after 180 seconds. Check Agent, Integrator, Filebeat and Indexer logs.')
+    else:
+        raise RuntimeError('Missing report or writeback, inspect Agent and Integrator logs')
+    report = found['sudo_root']['report']
+    kinds = {e['outcome'] for e in report['evidence'] if e.get('index_ref')}
+    if not {'created','success','group_grant'} <= kinds or found['success']['report']['failure_count'] != 5:
+        raise RuntimeError(f'Archive evidence incomplete: {kinds}')
+    if require_ai and not all(v['report'].get('agent_steps') and v['report'].get('analysis_mode','').startswith('deepseek-')
+                              for v in found.values()):
+        raise RuntimeError('DeepSeek tool review missing')
+    saved = dashboard('GET','/api/saved_objects/dashboard/login-triage')
+    result = {'fixture':user, 'dashboard':saved['id'], 'timeline':report['timeline'],
+              'cases':{k:{'id':v['id'], 'mode':v['report'].get('analysis_mode'),
+                          'tokens':v['report'].get('tokens',0)} for k,v in found.items()}}
+    (RUNTIME/'last-verification.json').write_text(json.dumps(result,indent=2,ensure_ascii=False), encoding='utf-8')
+    print(json.dumps(result,ensure_ascii=False))
 
 
 if __name__=='__main__':
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--require-ai', action='store_true')
+    main(parser.parse_args().require_ai)

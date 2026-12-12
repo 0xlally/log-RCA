@@ -1,64 +1,55 @@
-# 真实 Wazuh SSH 联调环境
+# Linux 实验环境部署和验收
 
-使用 Wazuh 官方 Docker 4.14.5 单节点配置，部署 Manager、Indexer 和 Dashboard。独立 Ubuntu 容器运行 OpenSSH、rsyslog 和 Wazuh Agent。另一个客户端容器用专用 poclogin 账号产生 5 次失败登录及一次成功登录，日志由 sshd 实际产生，经 Agent 上报。
+使用 Wazuh Docker 4.14.5 单节点、Python 3.11+、Docker Compose、Git、OpenSSL、python3-bcrypt 和 acl。Ubuntu 如有多个 Python 环境，建议使用 /usr/bin/python3。Windows 调试时 setup.py 使用 kali-linux WSL 提供 OpenSSL 和 bcrypt。
 
-```mermaid
-flowchart LR
-  C[SSH 测试客户端] -->|实际认证| S[Linux SSH 主机]
-  S -->|rsyslog 写 auth.log| A[Wazuh Agent]
-  A --> M[Wazuh Manager]
-  M -->|Integrator HTTPS| T[调查服务]
-  M -->|Filebeat 归档| I[Wazuh Indexer]
-  T -->|只读查询原始事件| I
-  T -->|写入调查结果索引| I
-  I --> U[Wazuh Dashboard 原生看板与 Discover]
-```
+## 首次部署
 
-## 准备和启动
-
-需要 Docker Compose、Git、Python 3、OpenSSL 和用于生成密码哈希的 python3-bcrypt。本机的 setup.py 在 Windows 调用 kali-linux WSL 的 OpenSSL/bcrypt。在 Linux 可直接运行，Docker 命令需要当前用户有权限。所有运行文件生成在 runtime，已加入 Git 忽略。
-
-从 investigation 目录执行。首次会下载官方配置并生成独立 CA、服务证书和随机密码。容器端口中只有调查台 8080 和原生 Wazuh Dashboard 8443 映射到宿主机回环地址。SSH 测试、Manager 和 Indexer 位于专用 Docker 网络。
+从 investigation 目录执行。准备好可用的宿主机端口，调查服务默认 8080，通过 RCA_PORT 指定后写入本机生成的 Compose 文件。下例使用 18480。Dashboard 固定为 8443，两者只绑定服务器回环地址。管理员初始开发密码见本机生成的 lab/runtime/credentials.json，开发配置仅用于隔离实验。
 
 ```sh
-python3 lab/setup.py
+umask 077
+RCA_PORT=18480 /usr/bin/python3 lab/setup.py
+/usr/bin/python3 -c 'from getpass import getpass; from pathlib import Path; Path("lab/runtime/deepseek.key").write_text(getpass("DeepSeek key: ").strip())'
 docker compose -f lab/runtime/compose.json build ssh-endpoint
 docker compose -f lab/runtime/compose.json up -d
-python3 lab/bootstrap.py
-python3 lab/dashboard.py
+/usr/bin/python3 lab/bootstrap.py
+/usr/bin/python3 lab/dashboard.py
 ```
 
-bootstrap 在 Indexer 就绪后创建 triage_reader 只读归档用户，并部署 Wazuh 集成脚本及开启 Filebeat archives。查询连接和告警推送均验证实验 CA。bootstrap 可重跑，容器卷保存日志与索引。若此前用 server.py 启动了 8080 上的本地回放服务，先终止该进程再启动容器服务。
+setup 生成实验 CA、服务证书、专用账号以及只读挂载。密钥文件权限为 0600，留空可用纯规则模式。轮换时就地重写密钥文件，下次调查重新读取。不要把密钥作为命令行参数、截图或提交内容。首次启动需要等待 Indexer 和 Dashboard 就绪。若看板尚未就绪，待 /api/status 可用后重跑 dashboard.py。
 
-联调覆盖普通 SSH 成功规则 5715 和 Wazuh 升级后的「多次失败后成功」规则 40112。集成配置显式包含这两个规则，避免升级告警的分组变化导致漏推送。Manager 的失败推送目录由 bootstrap 创建并设为 wazuh 用户可写。Agent 的注册配置保存在独立命名卷，重建测试容器可继续使用。
+bootstrap 负责部署解码器、规则、Integrator，开启 archives 索引，配置调查用户的归档读权限和结果索引读写权限。它只适用于本实验栈，会按生成的配置更新实验 Manager。生产接入前单独评估原始日志留存、数据出境、证书和用户权限。
 
-官方容器的持久化 Manager 配置可能保留旧内容。bootstrap 会比较生成配置与容器中的实际配置，有变化时应用并重启 Manager，再等待 Agent 恢复连接。修改本实验的集成配置后执行 setup.py 和 bootstrap.py，可确认实际运行文件也已更新。
+## 打开原生看板
 
-## 运行真实 SSH 用例
-
-先确认 Agent 已连接。exercise 脚本只连接这套环境的 ssh-endpoint，使用专用测试账号，最终将 Indexer 证据引用、规则 ID、Agent ID 和调查建议写入 runtime/last-verification.json。
-
-连续执行测试时，10 分钟窗口会包含先前轮次的失败记录。验证文件同时记录本轮 run_failure_count 和查询窗口总量 failure_count，便于核对本轮确实产生了 5 条失败。
+远程访问使用 SSH 转发，在自己电脑运行以下命令，把 user@server 换成服务器账号和地址。
 
 ```sh
-docker compose -f lab/runtime/compose.json exec wazuh.manager /var/ossec/bin/agent_control -l
-python3 lab/exercise.py
+ssh -N -L 127.0.0.1:18443:127.0.0.1:8443 user@server
 ```
 
-在 Wazuh Dashboard 打开 https://localhost:8443/app/dashboards#/view/login-triage 查看「可疑 SSH 登录调查」，或进入 Discover 打开已保存的「SSH 登录调查与下一步建议」。开发环境默认账号密码为 admin / 123456，当前配置保存在 runtime/credentials.json。已有环境可运行 `python3 lab/set_admin_password.py` 应用该开发密码。该 Dashboard 使用实验 CA，浏览器需信任该 CA。展开文档可查看 evidence 原始证据、Indexer 文档引用和 recommendations 补查步骤。服务的 8080 端口供集成/API 联调，访问令牌在 runtime/investigation-data/access-token。
+核实并信任本实验 CA 后，打开 [Linux 系统异常调查](https://localhost:18443/app/dashboards#/view/login-triage)。CA 公钥证书位于 lab/runtime/stack/config/wazuh_indexer_ssl_certs/root-ca.pem。仅在服务器本机访问时端口为 8443。看板默认最近 24 小时。按 case_id 筛选可以锁定单条调查。上方 Vega 图最多展示 6 组节点，相邻重复事件合并，完整关系保存在 graph 里。
 
-原始认证日志仍使用 wazuh-archives-*。调查结果写入专用 wazuh-investigations-1，按 case_id 更新同一文档。调查进程对原始日志只有读权限，对专用结果索引有写权限。写回任务与调查结果在同一 SQLite 事务中持久化，Indexer 暂时不可用时保留任务并重试。exercise 会核对原始事件引用和结果索引文档均存在后才判定通过。
+## 验收
 
-## 运维检查
+```sh
+/usr/bin/python3 -m unittest discover -s tests -v
+/usr/bin/python3 lab/exercise.py --require-ai
+```
+
+exercise 在 ssh-endpoint 中通过 logger 写入带随机测试用户名的合成认证日志，并在 /opt/rca-fixture 下实际新增测试文件。脚本不会创建系统账号或授予权限。真实 Agent、Manager、Integrator、Indexer、DeepSeek 和看板对象 API 参与联调。启用模型会产生调用费用。没有密钥时去掉 --require-ai。
+
+脚本核验 5 条调查、登录失败计数、关联证据引用、模型选取的工具和结果索引的更新时间。验证摘要保存在 lab/runtime/last-verification.json。断连与停止另有自动化测试。测试主机监控 /var/log/auth.log、/etc/ssh 和实验目录，其他配置文件需在目标 Agent 启用对应的文件完整性监控。
+
+## 日常维护
 
 ```sh
 docker compose -f lab/runtime/compose.json ps
-docker compose -f lab/runtime/compose.json logs --tail 80 investigation wazuh.manager
-docker compose -f lab/runtime/compose.json exec ssh-endpoint tail -n 40 /var/log/auth.log
-docker compose -f lab/runtime/compose.json exec wazuh.manager tail -n 20 /var/ossec/logs/alerts/alerts.json
-docker compose -f lab/runtime/compose.json exec wazuh.manager tail -n 20 /var/ossec/logs/archives/archives.json
+docker compose -f lab/runtime/compose.json exec wazuh.manager /var/ossec/bin/agent_control -l
+docker compose -f lab/runtime/compose.json logs --tail 40 investigation
+docker compose -f lab/runtime/compose.json exec -u wazuh wazuh.manager /var/ossec/integrations/custom-login-triage --replay
 ```
 
-停止时使用 `docker compose -f lab/runtime/compose.json stop`，恢复时使用 `up -d`。索引、Manager 日志、注册信息保存在 login-poc 命名卷中。试验主机重建时保留同名 Agent 的注册状态需核对，Agent 离线可用上述控制命令检查。失败推送保存在 Manager 的 queue/login-triage，可执行 Integrator 的 --replay 子命令补送。
+修改设备映射后重建调查容器以重新挂载文件。更新规则后重跑 bootstrap.py。调整结果字段后重跑 dashboard.py，该脚本更新实验看板和已有索引映射。日常停止用 docker compose -f lab/runtime/compose.json stop，恢复用 up -d。保留 lab/runtime 和 Docker 命名卷。
 
-实验配置为减少无关资源占用关闭该实验 Manager 的资产漏洞扫描、SCA 和文件扫描，保留日志解码和规则检测。首次运行需下载数 GB 镜像。整套环境使用专用账号和容器网络，网页是单团队 PoC 权限模型。VPN、来源设备资产映射和进程审计继续作为补查任务展示。
+如需从旧实验环境导入已完成的调查，先停调查容器，在 investigation 目录执行 python3 lab/import_history.py /path/to/sqlite-backup.db，再启动调查容器。导入幂等，历史报告保留原归档引用和嵌入证据，不能在新环境按旧 Agent 编号重查。

@@ -1,85 +1,44 @@
-# Linux SSH 登录调查服务
+# 调查服务与 API
 
-Python 3.11+，运行时全部使用标准库。作为 Wazuh 的调查扩展，接收 JSON 告警，回查成功之前同一主机、同一账号的 SSH 失败记录，生成证据和下一步排查设备建议。结果展示复用 Wazuh Dashboard 原生 Discover、保存的搜索和看板。真实环境启动与访问入口见 [部署说明](lab/README.md)。
+Python 3.11+ 标准库服务，单进程 SQLite 队列，适用于单个受信任的 Wazuh 集群。实验环境见[部署说明](lab/README.md)。
 
-## 本机启动和回放
+## 接入
 
-在 Linux 的 investigation 目录运行以下命令，可启动本地 API 调试模式。服务默认绑定 127.0.0.1:8080，首次自动生成 data/access-token。Wazuh 原生展示使用 lab 中的部署配置。
+Wazuh Manager 通过 custom-login-triage 投递到 /api/wazuh/alerts，按规则 5715、40112、5902、2961、100210、100211、5402、5403、5407、550、553、554、504 和 506 预筛选，再检查解码字段。100210 和 100211 是本项目补充的 Linux 管理组变更规则。规则匹配不代表已确认违规。504 和 506 覆盖 Agent 断连或停止，单个业务日志文件静默尚需另行监测。
 
-```sh
-python3 server.py
-```
-
-另一个终端执行下面命令。它通过 HTTP 导入 5 条脱敏合成的失败事件，再推送成功告警、重复告警，以及另一台设备的正常成功事件。结果通过 GET /api/cases 查询。失败事件走本地归档导入 API，成功告警走与 Wazuh 一致的接收 API。
-
-```sh
-python3 demo.py
-cat data/access-token
-python3 -m unittest discover -s tests -v
-```
-
-每次回放使用新事件 ID。默认规则为 10 分钟、5 条失败，环境变量 WINDOW_SECONDS、FAILURE_THRESHOLD 可调整。RETRY_DELAYS 默认 5,15,30 秒，未达到门槛、查询失败或查询结果截断时依次重试。首次命中也补查一次，等待 Filebeat 完成批量索引。服务重启后恢复待处理任务。日志时间必须带时区，Wazuh 可按用户时区展示。
-
-当前 Linux 实现使用 Wazuh JSON 外层 timestamp 作为查询时间轴。传统 syslog 的原文可能缺年份和时区，需核对 Wazuh 接收/分析时间与源设备时间的差值。试点保持主机时间同步，延迟较大或离线补传的日志需要进一步映射源事件时间后校准窗口。Agent ID 作为试点主机标识，服务按一个受信任的 Wazuh 集群和单团队运行。
-
-## 接入真实 Wazuh
-
-1. 在 Linux 试点主机安装 Wazuh Agent，按系统实际日志入口选 journald 或认证日志文件。确认 SSH 成功和失败事件均能到 Manager。Wazuh 自带 sshd 解码及登录规则。使用实际样例运行 wazuh-logtest 并检查 alerts.json 中的 decoder、data.dstuser、data.srcip、rule.groups 和 timestamp。可参考默认 5715 成功规则，子规则和自定义规则以实际输出为准。
-2. 开启试点 Manager 原始事件 JSON 归档和 Filebeat archives 索引，确认 wazuh-archives-* 有未告警的相关日志。本服务按 Agent ID 和时间窗查询 Indexer，再在程序中识别 SSH 结果及区分账号。对日志量大的设备可能遇到 1000 条上限，界面明确标记 truncated，重试后可人工缩小调查范围。Indexer 地址、索引名和字段格式需要现场验证。
-3. 配置 BACKEND=indexer，并填 INDEXER_URL=https://indexer-host:9200、INDEXER_USER、INDEXER_PASSWORD、INDEXER_CA（CA PEM 文件路径，可省略使用系统信任链）、INDEXER_INDEX=wazuh-archives-*。查询账号授予试点归档索引读取权限，服务校验 TLS 证书。PoC 的本地导入数据留在 SQLite，indexer 模式的历史查询直接使用远端索引。
-4. 把 integrations/custom-login-triage 部署到 Manager 的 /var/ossec/integrations/custom-login-triage，设 root:wazuh 和 0750。在 /var/ossec/etc/login-triage.json 填下方配置，设 root:wazuh 和 0640。配置文件的令牌与服务一致，ca_file 指向调查服务 HTTPS 证书的 CA，agents 为允许的试点 Agent ID。
-
-```json
-{
-  "url": "https://triage.example.internal/api/wazuh/alerts",
-  "token": "替换为调查服务生成的访问令牌",
-  "ca_file": "/var/ossec/etc/triage-ca.pem",
-  "agents": ["001", "002"],
-  "spool": "/var/ossec/queue/login-triage"
-}
-```
-
-在 Manager ossec.conf 中加入集成配置，验证后应用。
-
-```xml
-<integration>
-  <name>custom-login-triage</name>
-  <group>authentication_success</group>
-  <alert_format>json</alert_format>
-</integration>
-```
-
-自定义脚本每次做两次短超时投递，失败写入本地 spool。可由 systemd timer 或现有调度器定期执行 `/var/ossec/integrations/custom-login-triage --replay`，每次最多重放 100 条。服务端在 SQLite 提交后返回 202，后台异步调查。
-部署时先创建 spool 目录并给予实际运行集成脚本的 wazuh 用户写权限。真实归档可重复使用告警偏移 ID，服务使用 Manager、Agent、时间、位置和原始日志组合识别事件，防止不同记录被误合并。实际 SSH 集成需同时覆盖普通成功 5715 和升级告警 40112，参见 [真实环境部署说明](lab/README.md)。
-
-## API
-
-所有 /api 接口都要 `Authorization: Bearer <token>`，适用于内网单团队 PoC。默认监听回环地址，通过部署目录的 Nginx 示例提供 HTTPS。若使用 API_TOKEN 环境变量，长度至少 24 字符，由部署方分发给集成脚本。用户侧界面使用 Wazuh 自身的登录和索引权限。
+集成脚本使用 HTTPS 和实验 CA。请求失败后写入本地 spool，支持 --replay 重放。调查服务先持久化再异步处理，首次命中也补查一次以等待 Filebeat。按 case_id 更新 wazuh-investigations-1，写回失败的任务留在 outbox 重试。历史导入记录只读。
 
 | 接口 | 用途 |
 | --- | --- |
-| POST /api/wazuh/alerts | 一条 Wazuh JSON，识别 SSH 成功事件后创建调查，失败事件仅存本地记录 |
-| POST /api/events | 一条 Wazuh JSON，导入本地回放记录 |
-| GET /api/cases | 最近 100 条调查、证据及下一步建议 |
-| POST /api/cases/{id}/retry | JSON 空对象，重新回查同一调查 |
-| GET /health | 无鉴权的存活状态 |
+| GET /health | 存活检查 |
+| POST /api/wazuh/alerts | 接收一条 Wazuh JSON 告警 |
+| POST /api/events | 本地模式回放一条归档记录 |
+| GET /api/cases | 最近 100 条调查、证据与建议 |
+| POST /api/cases/{id}/retry | 发送空 JSON 对象重查本环境的调查，可能再次调用模型 |
 
-## 推荐逻辑
+所有 /api 请求使用 Authorization Bearer 认证。实验令牌在 lab/runtime/investigation-data/access-token。自部署可通过 API_TOKEN 或 DATA_DIR 下的 access-token 配置。API 包含原文，限有权限的内部人员访问。
 
-命中后先核对目标设备的 sshd 认证记录，然后推荐同设备的 sudo、auditd 或 EDR 记录，以查看登录后活动。存在来源 IP 时，推荐先查事件时刻的资产或 VPN/跳板机会话映射，再决定来源设备。每项给出设备、日志类型、时间窗、关联字段及待验证问题。sudo/审计、资产、VPN 数据源在当前版本生成补查任务，接入状态标为待确认或待接入。SSH 历史查询已实现本地和 Indexer 两种后端。
+## 调查和模型边界
 
-结果区分 records_found、coverage_unknown、query_failed、truncated。未接入采集覆盖监控，因此零匹配一直标记覆盖未知。索引超时、分片失败或数据超过上限会保留补证状态。
+1. BACKEND=indexer 时从 wazuh-archives-* 查询，限定 Agent 和时间。使用 INDEXER_URL、INDEXER_USER、INDEXER_PASSWORD、INDEXER_CA，按需覆盖 INDEXER_INDEX。每次最多取 1000 条，原始引用保存在 evidence。主查询使用 Manager 时间找候选，源日志有时区时按源时间排序，离线补传可能超出查询范围。
+2. WINDOW_SECONDS 和 FAILURE_THRESHOLD 默认为 600 和 5。未达门槛的 SSH 登录不调用模型。创建记录回看 30 天，使用最近一次同名创建记录划分时间段，仍需人工核实 UID。新建账号的后续事件读取截至本轮已入库记录，后续可重查。
+3. 启用模型时，服务只将预定义事件类型、相对秒数、计数、状态和候选检查项发送到 [DeepSeek 官方接口](https://api-docs.deepseek.com/)。DEEPSEEK_MODEL 默认 deepseek-flash，密钥读取 DEEPSEEK_KEY_FILE 或 DEEPSEEK_API_KEY。每轮使用 [JSON 输出](https://api-docs.deepseek.com/guides/json_mode)，最多 3 轮，预留总计 8192 Token，每轮最多生成 320 Token。
+4. 工具只允许选择同账号历史登录、主机权限记录、配置变更和采集状态。参数由程序生成。agent_steps 记录调用顺序，tool_evidence 保存查询窗口与引用。模型只能选择预设假设、证据编号、风险优先级和补查项。ai_evidence 可与 graph.nodes 对照。原始字段、账号、主机名、IP、路径和命令不发给模型。
+5. analysis_mode 为 rules 时使用规则，rules_fallback 表示模型调用失败或返回无效。优先级和模型建议保留各自字段。review 需人工复核，inconclusive 表示证据不足。没有自动处置或自动结案。
 
-## Linux 常驻部署
+## 扩展设备
 
-将此目录放到 /opt/login-investigation，创建系统用户 login-triage，并将 /var/lib/login-investigation 归该用户。使用 deploy/investigation.service，配置可放 /etc/login-investigation.env，限制文件权限。按实际域名和证书调整 deploy/nginx.conf。data 中有令牌和 SQLite 数据，需要按试点要求备份和清理，当前使用单进程 worker，适用于小规模 PoC。
+在 lab/runtime/devices.json 填入已接入 Wazuh 归档的设备，例如以下虚构配置。
 
-## 实现范围和验证边界
+```json
+{
+  "firewall": {"name": "实验防火墙", "agent_id": "009"},
+  "gateway": {"name": "实验堡垒机", "agent_id": "010"}
+}
+```
 
-Wazuh 提供日志采集、解码、基础规则、归档索引、Integrator 和用户界面。此项目实现告警回查、补证重试、设备和日志推荐、调查结果写回。已在 Docker Linux 环境使用专用 SSH 账号验证 Agent → Manager → Integrator → 调查服务 → Indexer 原始日志查询 → 调查结果索引，原生看板和保存的搜索已通过 API 创建并回读。13 项自动测试覆盖主机/账号/时间隔离、归档 ID 重复、关联事件副本、延迟归档、查询错误、HTTP 鉴权和写回失败重试。浏览器访问 Wazuh Dashboard 需要信任实验 CA。当前为内网 PoC，VPN 和资产台账仍以补查任务提供。
+支持 vpn、gateway、firewall、assets、windows、edr。通用适配器仅按 agent.id、data.srcip 和时间查询候选，最多 20 个来源地址、20 条结果。归档字段不符合约定时需要单独映射。入口 IP 不唯一，确认身份还要结合会话、目标地址、端口、时间和资产记录。recommendations 分别标明未接入、缺少关联地址、零匹配且覆盖未知、结果截断和查询失败。
 
-官方参考资料
+## 独立调试
 
-- [Wazuh Integrator](https://documentation.wazuh.com/current/user-manual/manager/integration-with-external-apis.html)
-- [Wazuh 原始事件归档](https://documentation.wazuh.com/current/user-manual/manager/event-logging.html)
-- [Wazuh SSH 规则](https://github.com/wazuh/wazuh/blob/v4.14.11/ruleset/rules/0095-sshd_rules.xml)
+在本目录执行 python3 server.py，另一个终端运行 python3 demo.py 可回放合成 SSH 记录。默认监听 127.0.0.1:8080。deploy 下有 systemd 与 Nginx 样例。独立调试默认不写回 Wazuh，只有配置好索引权限后才启用 WAZUH_WRITEBACK=1。

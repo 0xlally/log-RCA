@@ -1,4 +1,4 @@
-"""Linux SSH login investigation PoC, Python standard library only."""
+"""Wazuh Linux investigation service, Python standard library only."""
 import base64
 import hashlib
 import hmac
@@ -21,6 +21,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from wazuh_output import document, publish
+from investigation_agent import Agent, system_record, TRIGGERS
 
 ROOT = Path(__file__).resolve().parent
 SSH = re.compile(r"\b(Accepted|Failed) (?:password|publickey|keyboard-interactive(?:/pam)?) for (?:invalid user )?(\S+) from (\S+)")
@@ -53,7 +54,10 @@ def normalize(raw):
         raise ValueError("缺少 agent.id，无法确定目标主机")
     match = SSH.search(str(raw.get("full_log", "")))
     groups = rule.get("groups") or []
-    if match:
+    system = system_record(decoder.get("name"), data, rule, raw.get("full_log", ""), raw.get("syscheck"))
+    if system:
+        outcome, user, source = system["outcome"], system["user"], ""
+    elif match and decoder.get("name", "").startswith("sshd"):
         outcome = "success" if match[1] == "Accepted" else "failure"
         user, source = match[2], match[3]
     elif decoder.get("name", "").startswith("sshd"):
@@ -86,15 +90,16 @@ def normalize(raw):
     record = [source_time, raw.get("location"), raw["full_log"]] if raw.get("full_log") else [raw.get("id"), event_time, data]
     identity = [manager.get("name", "default"), host, record]
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    return {"id": key, "host": host, "host_name": str(agent.get("name") or host),
+    return {**(system or {}), "id": key, "host": host, "host_name": str(agent.get("name") or host),
             "user": str(user), "source": source, "outcome": outcome,
-            "time": event_time, "raw": raw}
+            "time": event_time, "observed": source_time, "raw": raw}
 
 
 class Service:
     def __init__(self, database, backend="local"):
         self.database = str(database)
         self.backend = backend
+        self.agent = Agent(self.history, self.archive)
         self.writeback = os.getenv('WAZUH_WRITEBACK', '0') == '1'
         if backend not in ("local", "indexer"):
             raise ValueError("BACKEND 应为 local 或 indexer")
@@ -132,11 +137,11 @@ class Service:
     def ingest(self, raw, investigate=False):
         event = normalize(raw)
         if not event:
-            return {"status": "ignored", "reason": "仅处理可识别的 SSH 认证事件"}
+            return {"status": "ignored", "reason": "未识别的 Linux 认证或权限事件"}
         now = stamp(datetime.now(timezone.utc))
         with self.connect() as db:
             db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)", (event["id"], event["host"], event["user"], event["time"], json.dumps(event)))
-            if investigate and event["outcome"] == "success":
+            if investigate and event["outcome"] in TRIGGERS:
                 db.execute("INSERT OR IGNORE INTO cases(id,event,report,state,updated) VALUES(?,?,?,'queued',?)",
                            (event["id"], json.dumps(event), "{}", now))
                 return {"status": "accepted", "case_id": event["id"]}
@@ -144,43 +149,77 @@ class Service:
 
     def search(self, event):
         start = stamp(utc(event["time"]) - timedelta(seconds=self.window))
+        return self.history(event, start, "login")
+
+    def history(self, event, start, purpose):
+        end = event["time"]
+        if purpose == "followup":
+            end = stamp(min(datetime.now(timezone.utc),utc(end)+timedelta(hours=24)))
+        else:
+            # Several records can arrive in the same Filebeat batch.
+            end = stamp(utc(end) + timedelta(milliseconds=1))
+        if purpose == "creation":
+            kinds = {"created"}
+        elif purpose in ("activity", "followup"):
+            kinds = {"success", "failure", "group_grant", "sudo_root"}
+        else:
+            kinds = {"success", "failure"}
         if self.backend == "local":
             with self.connect() as db:
-                rows = db.execute("SELECT payload FROM events WHERE host=? AND user=? AND time>=? AND time<? ORDER BY time LIMIT 1001",
-                                  (event["host"], event["user"], start, event["time"])).fetchall()
+                rows = db.execute("""SELECT payload FROM events WHERE host=? AND user=? AND time>=? AND time<?
+                    AND json_extract(payload,'$.outcome') IN (SELECT value FROM json_each(?))
+                    AND id!=? ORDER BY time DESC LIMIT 1001""",
+                    (event["host"], event["user"], start, end, json.dumps(list(kinds)), event["id"])).fetchall()
             return [json.loads(x[0]) for x in rows[:1000]], len(rows) > 1000, start
+        filters = [{"term": {"agent.id": event["host"]}}]
+        if purpose == "creation":
+            filters += [{"term": {"decoder.name": "useradd"}}, {"term": {"data.dstuser": event["user"]}}]
+        elif purpose in ("activity", "followup"):
+            filters += [{"bool": {"minimum_should_match": 1, "should": [
+                {"term": {key: event["user"]}} for key in ("data.dstuser", "data.srcuser")]}}]
+        hits, truncated = self.archive(filters, start, end)
+        events = []
+        for hit in hits:
+            item = normalize(hit["_source"])
+            if (item and item["host"] == event["host"] and item["user"] == event["user"]
+                    and item["id"] != event["id"] and item["outcome"] in kinds
+                    and start <= item["time"] < end):
+                item["index_ref"] = {"index": hit["_index"], "id": hit["_id"]}
+                events.append(item)
+        return events, truncated, start
+
+    def archive(self, filters, start, end, limit=1000):
         base = os.environ.get("INDEXER_URL", "")
         if urlparse(base).scheme != "https":
             raise ValueError("INDEXER_URL 需要 HTTPS")
         index = os.getenv("INDEXER_INDEX", "wazuh-archives-*")
         if not re.fullmatch(r"[a-zA-Z0-9_*.,-]+", index):
             raise ValueError("INDEXER_INDEX 格式错误")
-        query = {"size": 1000, "track_total_hits": True, "sort": [{"timestamp": "asc"}], "query": {"bool": {"filter": [
-            {"term": {"agent.id": event["host"]}},
-            {"range": {"timestamp": {"gte": start, "lt": event["time"]}}}
-        ]}}}
+        query = {"size": limit, "track_total_hits": True, "sort": [{"timestamp": "desc"}],
+                 "query": {"bool": {"filter": filters + [{"range": {"timestamp": {"gte": start, "lt": end}}}]}}}
         credentials = os.environ.get("INDEXER_USER", "") + ":" + os.environ.get("INDEXER_PASSWORD", "")
         request = Request(base.rstrip("/") + "/" + index + "/_search", data=json.dumps(query).encode(),
                           headers={"Authorization": "Basic " + base64.b64encode(credentials.encode()).decode(), "Content-Type": "application/json"})
         context = ssl.create_default_context(cafile=os.environ.get("INDEXER_CA") or None)
         with urlopen(request, timeout=10, context=context) as response:
             result = json.load(response)
-        if result.get("timed_out") or result.get("_shards", {}).get("failed", 0):
+        if result.get("timed_out") or result.get("_shards", {}).get("failed", 0) or result.get("_shards", {}).get("total") == 0:
             raise ValueError("索引查询超时或分片失败")
         hits = result["hits"]["hits"]
         total = result["hits"]["total"]
         total_count = total["value"] if isinstance(total, dict) else total
         truncated = total_count > len(hits) or (isinstance(total, dict) and total.get("relation") != "eq")
-        events = []
-        for hit in hits:
-            item = normalize(hit["_source"])
-            if item and item["host"] == event["host"] and item["user"] == event["user"]:
-                item["index_ref"] = {"index": hit["_index"], "id": hit["_id"]}
-                events.append(item)
-        return events, truncated, start
+        return hits, truncated
 
     def report(self, event):
+        if event["outcome"] != "success":
+            return self.agent.investigate(event, self.backend, self.threshold)
         records, truncated, start = self.search(event)
+        # Multiple auth events can have the same manager timestamp after an agent reconnects.
+        # Only count failures strictly preceding success on the source clock.
+        success_at = event.get("observed",event["time"])
+        since = stamp(utc(success_at) - timedelta(seconds=self.window))
+        records = [x for x in records if since <= x.get("observed",x["time"]) < success_at]
         failures = {x["id"]: x for x in records if x["outcome"] == "failure"}
         matched = len(failures) >= self.threshold
         end = stamp(utc(event["time"]) + timedelta(minutes=10))
@@ -196,13 +235,14 @@ class Service:
             recommendations.append({"priority": 3, "device": "来源地址 " + event["source"] + " 对应设备或 VPN / 跳板机",
                                     "source": "资产映射与网关会话日志", "availability": "待接入资产或网关数据",
                                     "question": "先核对事件时刻的地址归属，再决定补查哪台来源设备的终端日志。共享出口需要网关会话映射。", **common})
-        return {"matched": matched, "failure_count": len(failures), "threshold": self.threshold,
+        report = {"matched": matched, "failure_count": len(failures), "threshold": self.threshold,
                 "query_status": "truncated" if truncated else "records_found" if records else "coverage_unknown",
                 "coverage": "覆盖待核验，零匹配需核对日志接入和保留范围", "backend": self.backend,
                 "summary": f"{host} 上 {user} 成功登录前 {self.window // 60} 分钟发现 {len(failures)} 条失败记录，" + ("达到调查门槛，待人工核验。" if matched else "等待补证或人工核对采集覆盖。"),
-                "evidence": sorted(failures.values(), key=lambda x: x["time"]) + [event],
+                "evidence": sorted(failures.values(), key=lambda x: x.get("observed",x["time"])) + [event],
                 "recommendations": recommendations, "window": common,
                 "source_relation": "同一来源" if failures and event["source"] and all(x["source"] == event["source"] for x in failures.values()) else "来源不同或缺失，需核查" if failures else "当前没有失败记录可供比较来源"}
+        return self.agent.enrich_login(event, report)
 
     def process_one(self):
         with self.connect() as db:
@@ -218,15 +258,17 @@ class Service:
             logging.warning("Investigation query failed (%s)", type(error).__name__)
             report = {"matched": False, "query_status": "query_failed", "summary": "日志查询失败，请检查查询后端、证书和索引权限。", "evidence": [event], "recommendations": []}
         attempts = row["attempts"] + 1
-        needs_retry = not report["matched"] or report["query_status"] in ("truncated", "query_failed")
+        needs_retry = not report["matched"] or report["query_status"] in ("truncated", "query_failed") or report.get("retry_missing")
         # Recheck even an initial match once so Filebeat can finish its batch.
         retry = attempts <= len(self.retries) and (needs_retry or attempts == 1)
         state = "queued" if retry else "review" if report["matched"] else "inconclusive"
+        if not retry and report.get("graph") and report["matched"]:
+            self.agent.assess(event, report)
         updated = stamp(datetime.now(timezone.utc))
         with self.connect() as db:
             db.execute("UPDATE cases SET report=?,state=?,attempts=?,next_run=?,updated=? WHERE id=?",
                        (json.dumps(report), state, attempts, time.time() + (self.retries[attempts-1] if retry else 0), updated, row["id"]))
-            if self.writeback and not retry:
+            if self.writeback and (not retry or event["outcome"] != "success"):
                 self.enqueue_output(db, row['id'], event, report, state, updated)
         return True
 
@@ -293,7 +335,7 @@ def handler(service, token):
             if route == "/health":
                 return self.send(200, {"status": "ok"})
             if route == '/':
-                return self.send(200, {'service':'SSH investigation extension', 'interface':'Wazuh Dashboard',
+                return self.send(200, {'service':'Linux investigation agent', 'interface':'Wazuh Dashboard',
                                        'url':os.getenv('WAZUH_DASHBOARD_URL','https://localhost:8443/app/dashboards#/view/login-triage')})
             if not self.authorized():
                 return self.send(401, {"error": "需要 Bearer Token"})
@@ -316,8 +358,9 @@ def handler(service, token):
                 if route.startswith("/api/cases/") and route.endswith("/retry"):
                     key = route.split("/")[3]
                     with service.connect() as db:
-                        changed = db.execute("UPDATE cases SET state='queued', attempts=0,next_run=0 WHERE id=? AND state!='processing'", (key,)).rowcount
-                    return self.send(202 if changed else 409, {"status": "queued" if changed else "未找到或正在调查"})
+                        changed = db.execute("""UPDATE cases SET state='queued', attempts=0,next_run=0
+                            WHERE id=? AND state!='processing' AND json_extract(event,'$.origin') IS NULL""", (key,)).rowcount
+                    return self.send(202 if changed else 409, {"status": "queued" if changed else "历史只读、未找到或正在调查"})
                 return self.send(404, {"error": "未找到接口"})
             except (ValueError, TypeError, KeyError, AttributeError) as error:
                 return self.send(400, {"error": str(error)})

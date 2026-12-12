@@ -41,7 +41,10 @@ def main():
     agent = payload.get("agent", {}).get("id")
     if config.get("agents") and agent not in config["agents"]:
         return 0
-    if not payload.get("decoder", {}).get("name", "").startswith("sshd"):
+    decoder = payload.get("decoder", {}).get("name", "")
+    rid = str(payload.get("rule", {}).get("id"))
+    if not (decoder.startswith("sshd") or decoder in ("gpasswd", "rca-usermod", "sudo", "useradd")
+            or rid in ("550","553","554","504","506")):
         return 0
     for _ in range(2):
         try:
